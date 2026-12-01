@@ -1,30 +1,28 @@
 #!/usr/bin/env python3
 
 """
+forked from
+https://github.com/dmcp718/fs-folder-sizes/tree/main
+
 Folder Size Scanner - A high-performance directory size analyzer
 
 Usage:
-    ./folder_sizes.py --mount-point /path/to/scan [options]
+    ./folder_sizes.py --remote_root /path/to/scan [options]
 
 Options:
-    --mount-point PATH    Root directory path to scan (required)
+    --remote_root PATH    Root directory path to scan (required)
     --output FILE        Output CSV file path (default: folder_sizes.csv)
-    --include-hidden     Include hidden files and folders starting with "."
     --workers N          Number of scanner threads (default: 8)
-    --top-level        Only report sizes for top-level directories
 
 Examples:
     # Basic scan of a directory
-    ./folder_sizes.py --mount-point /data
+    ./folder_sizes.py --remote_root /data
 
     # Scan with custom output file
-    ./folder_sizes.py --mount-point /data --output sizes.csv
+    ./folder_sizes.py --remote_root /data --output sizes.csv
 
     # Include hidden files and use 16 worker threads
-    ./folder_sizes.py --mount-point /data --include-hidden --workers 16
-
-    # Only show top-level directory sizes
-    ./folder_sizes.py --mount-point /data --top-level
+    ./folder_sizes.py --remote_root /data --include-hidden --workers 16
 
 The scanner will:
     1. Recursively scan the specified directory
@@ -51,6 +49,9 @@ import threading
 from queue import Queue, Empty
 from collections import defaultdict
 import sys
+import dropbox
+from dropbox_auth import create_dropbox_client
+from dropbox import content_hash
 
 @dataclass
 class ScanStats:
@@ -92,21 +93,17 @@ class BatchCounter:
         self.size += size
 
 class FolderScanner:
-    def __init__(self, mount_point: str, include_hidden: bool = False, max_workers: int = None, top_level: bool = False):
-        self.root = Path(mount_point)
-        self.include_hidden = include_hidden
+    def __init__(self, dbx:dropbox.Dropbox, remote_root: str, max_workers: int = None):
+        self._dbx = dbx
+        self.remote_root = remote_root
         self.max_workers = max_workers if max_workers is not None else min(32, (os.cpu_count() or 8) * 2)
-        self.top_level = top_level
+        self.file_metadata = []
         self.stats = ScanStats()
         self.folder_sizes = defaultdict(int)
         self._stats_lock = threading.Lock()
         self.work_queue = Queue()
         self.processed_dirs = set()
         self._running = threading.Event()
-
-    def _should_skip(self, name: str) -> bool:
-        """Check if file/directory should be skipped."""
-        return not self.include_hidden and name.startswith('.')
 
     def _process_directory(self) -> None:
         """Worker function to process directories from the queue."""
@@ -115,7 +112,7 @@ class FolderScanner:
 
         while self._running.is_set():
             try:
-                directory = self.work_queue.get_nowait()
+                remote_folder = self.work_queue.get_nowait()
             except Empty:
                 if self.work_queue.empty():
                     time.sleep(0.05)  # Slightly longer sleep
@@ -124,35 +121,35 @@ class FolderScanner:
                 continue
 
             try:
-                with os.scandir(directory) as entries:
-                    dir_size = 0
-                    subdirs = []
-
-                    # Process files and collect directories
-                    for entry in entries:
-                        if self._should_skip(entry.name):
-                            continue
-                        
-                        try:
-                            if entry.is_file(follow_symlinks=False):
-                                size = entry.stat().st_size
-                                dir_size += size
-                                local_counter.update(files=1, size=size)
-                            elif entry.is_dir(follow_symlinks=False):
-                                subdirs.append(entry.path)
-                        except (PermissionError, OSError):
-                            continue
-
-                    # Process directories
+                subdirs = []
+                empty_dirs = []
+                all_entries = []
+                dir_size = 0
+                result = self._dbx.files_list_folder(remote_folder)
+                if len(result.entries) == 0:
+                    empty_dirs.append(remote_folder)
+                else:
+                    all_entries.extend(result.entries)
+                    while result.has_more:
+                        result = self._dbx.files_list_folder_continue(result.cursor)
+                        all_entries.extend(result.entries)
+                for entry in all_entries:
+                    if isinstance(entry, dropbox.files.FolderMetadata):
+                       subdirs.append(entry.path_display)
+                    else:
+                        self.file_metadata.append(entry)
+                        dir_size += entry.size
+                        local_counter.update(files=1, size=entry.size)
+                        # Process directories
                     with self._stats_lock:
                         for subdir in subdirs:
                             if subdir not in self.processed_dirs:
                                 self.work_queue.put(subdir)
                                 self.processed_dirs.add(subdir)
-                        local_counter.update(dirs=len(subdirs))
+                                local_counter.update(dirs=1)
 
                     # Store directory size
-                    local_sizes[str(directory)] = dir_size
+                    local_sizes[remote_folder] = dir_size
 
                     # Update stats every 2000 files
                     if local_counter.files >= 2000:
@@ -164,9 +161,9 @@ class FolderScanner:
                                 self.folder_sizes[path] += size
                         local_counter = BatchCounter()
                         local_sizes.clear()
-
             except Exception as e:
-                print(f"Error processing {directory}: {e}")
+                print(f"Error processing {remote_folder}: {e}")
+                raise
             finally:
                 self.work_queue.task_done()
 
@@ -186,9 +183,8 @@ class FolderScanner:
             self._running.set()
             
             # Initialize queue with root directory
-            root_str = str(self.root)
-            self.work_queue.put(root_str)
-            self.processed_dirs.add(root_str)
+            self.work_queue.put(self.remote_root)
+            self.processed_dirs.add(self.remote_root)
             
             # Start worker threads
             workers = []
@@ -271,16 +267,9 @@ class FolderScanner:
             # Get sorted items
             items = sorted(self.folder_sizes.items())
             
-            # Filter for top-level if requested
-            if self.top_level:
-                root_str = str(self.root)
-                items = [(p, s) for p, s in items if 
-                        p == root_str or  # Include root
-                        Path(p).parent == self.root]  # Include direct children
-            
             # Write to CSV
             for path, size in items:
-                rel_path = "/" if path == str(self.root) else str(Path(path).relative_to(self.root))
+                rel_path = "/" if path == str(self.remote_root) else str(Path(path).relative_to(self.remote_root))
                 writer.writerow([rel_path, human_readable_size(size)])
 
     def print_summary(self) -> None:
@@ -311,37 +300,30 @@ def main():
         epilog="""
 Examples:
     # Basic scan
-    ./folder_sizes.py --mount-point /data
-
-    # Only show top-level directory sizes
-    ./folder_sizes.py --mount-point /data --top-level
+    ./folder_sizes.py --remote_root /data
 
     # Include hidden files with 16 workers
-    ./folder_sizes.py --mount-point /data --include-hidden --workers 16
+    ./folder_sizes.py --remote_root /data  --workers 16
         """)
     
-    parser.add_argument('--mount-point', required=True, 
+    parser.add_argument('--remote_root', required=True, 
                        help='Root path to scan')
     default_output = get_executable_dir() / 'folder_sizes.csv'
     parser.add_argument('--output', default=default_output,
                        help='Output CSV file path (default: folder_sizes.csv)')
-    parser.add_argument('--include-hidden', action='store_true',
-                       help='Include hidden files and folders (starting with ".")')
     parser.add_argument('--workers', type=int, default=16,
                        help='Number of worker threads (default: 16)')
-    parser.add_argument('--top-level', action='store_true',
-                       help='Only report sizes for top-level directories')
     args = parser.parse_args()
 
+    dbx = create_dropbox_client()
     scanner = FolderScanner(
-        args.mount_point,
-        include_hidden=args.include_hidden,
+        dbx,
+        args.remote_root,
         max_workers=args.workers,
-        top_level=args.top_level
     )
 
     print("\n")
-    print(f"Starting scan of {args.mount_point}")
+    print(f"Scanning {args.remote_root}.\n Start time: {time.ctime()}")
     
     try:
         scanner.scan()

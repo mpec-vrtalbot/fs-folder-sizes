@@ -2,7 +2,13 @@
 build/
 dist/
 venv/
+*.venv/**
 __pycache__/
 *.pyc
 *.spec
 .DS_Store
+# Dropbox credentials
+.dropbox*
+# Output files
+*.csv
+
