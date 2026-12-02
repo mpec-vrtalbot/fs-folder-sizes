@@ -1,5 +1,5 @@
 # Runtime dependencies
-# None - only standard library modules used
+dropbox>=12.2.5
 
 # Development dependencies
-pyinstaller>=6.0.0  # For building standalone executable
+# pyinstaller>=6.0.0  # For building standalone executable, if desired
