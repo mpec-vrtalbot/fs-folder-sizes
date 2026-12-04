@@ -7,22 +7,22 @@ https://github.com/dmcp718/fs-folder-sizes/tree/main
 Folder Size Scanner - A high-performance directory size analyzer
 
 Usage:
-    ./folder_sizes.py --remote_root /path/to/scan [options]
+    ./folder_sizes.py --rootdir /path/to/scan [options]
 
 Options:
-    --remote_root PATH    Root directory path to scan (required)
-    --output FILE        Output CSV file path (default: folder_sizes.csv)
+    --rootdir PATH   Root directory path to scan (required)
+    --output FILE        Output CSV file path (default: folder_size_outputs.csv)
     --workers N          Number of scanner threads (default: 8)
 
 Examples:
     # Basic scan of a directory
-    ./folder_sizes.py --remote_root /data
+    ./folder_sizes.py --rootdir /data
 
     # Scan with custom output file
-    ./folder_sizes.py --remote_root /data --output sizes.csv
+    ./folder_sizes.py --rootdir /data --output sizes.csv
 
-    # Include hidden files and use 16 worker threads
-    ./folder_sizes.py --remote_root /data --include-hidden --workers 16
+    # Use 16 worker threads
+    ./folder_sizes.py --rootdir /data --workers 16
 
 The scanner will:
     1. Recursively scan the specified directory
@@ -260,7 +260,7 @@ class FolderScanner:
 
     def write_folder_sizes_report(self, output_file: str) -> None:
         """Write folder sizes to CSV file."""
-        with open(output_file, 'w', newline='') as f:
+        with open(output_file, 'w', encoding="utf-8", newline='') as f:
             writer = csv.writer(f)
             writer.writerow(['Folder Path', 'Size'])
             
@@ -269,7 +269,7 @@ class FolderScanner:
             
             # Write to CSV
             for path, size in items:
-                rel_path = "/" if path == str(self.remote_root) else str(Path(path).relative_to(self.remote_root))
+                rel_path = "/" if path == self.remote_root else str(Path(path).relative_to(self.remote_root))
                 writer.writerow([rel_path, human_readable_size(size)])
 
     def print_summary(self) -> None:
@@ -300,30 +300,30 @@ def main():
         epilog="""
 Examples:
     # Basic scan
-    ./folder_sizes.py --remote_root /data
+    ./folder_sizes.py --rootdir /data
 
-    # Include hidden files with 16 workers
-    ./folder_sizes.py --remote_root /data  --workers 16
+    # Scan with 16 workers
+    ./folder_sizes.py --rootdir /data --workers 16
         """)
     
-    parser.add_argument('--remote_root', required=True, 
-                       help='Root path to scan')
-    default_output = get_executable_dir() / 'folder_sizes.csv'
+    parser.add_argument('--rootdir', required=True, 
+                       help='Root Dropbox path to scan (e.g., /MPEC/MPEC Model Proj/Healey)')
+    default_output = get_executable_dir() / 'folder_size_outputs.csv'
     parser.add_argument('--output', default=default_output,
-                       help='Output CSV file path (default: folder_sizes.csv)')
-    parser.add_argument('--workers', type=int, default=16,
-                       help='Number of worker threads (default: 16)')
+                       help='Output CSV file path (default: folder_size_outputs.csv)')
+    parser.add_argument('--workers', type=int, default=9,
+                       help='Number of worker threads (default: 9)')
     args = parser.parse_args()
 
     dbx = create_dropbox_client()
     scanner = FolderScanner(
         dbx,
-        args.remote_root,
+        args.rootdir,
         max_workers=args.workers,
     )
 
     print("\n")
-    print(f"Scanning {args.remote_root}.\n Start time: {time.ctime()}")
+    print(f"Scanning {args.rootdir}\n Start time: {time.ctime()}")
     
     try:
         scanner.scan()

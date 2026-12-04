@@ -51,7 +51,7 @@ python folder_sizes.py --remote_root /path/to/scan [options]
 ### Options
 
 -   `--remote_root PATH`: Root Dropbox directory to scan (required).
--   `--output FILE`: Output CSV file path (default: `folder_sizes.csv`).
+-   `--output FILE`: Output CSV file path (default: `folder_size_outputs.csv`).
 -   `--workers N`: Number of scanner threads (default: 8).
 
 ### Examples
