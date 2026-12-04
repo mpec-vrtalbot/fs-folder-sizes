@@ -11,4 +11,6 @@ __pycache__/
 .dropbox*
 # Output files
 *.csv
+# Profiling
+*.prof
 
