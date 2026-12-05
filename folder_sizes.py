@@ -96,7 +96,7 @@ class FolderScanner:
     def __init__(self, dbx:dropbox.Dropbox, remote_root: str, max_workers: int = None):
         self._dbx = dbx
         self.remote_root = remote_root
-        self.max_workers = max_workers if max_workers is not None else min(32, (os.cpu_count() or 8) * 2)
+        self.max_workers = max_workers if max_workers is not None else os.cpu_count()*5
         self.file_metadata = []
         self.stats = ScanStats()
         self.folder_sizes = defaultdict(int)
@@ -311,8 +311,8 @@ Examples:
     default_output = get_executable_dir() / 'folder_size_outputs.csv'
     parser.add_argument('--output', default=default_output,
                        help='Output CSV file path (default: folder_size_outputs.csv)')
-    parser.add_argument('--workers', type=int, default=9,
-                       help='Number of worker threads (default: 9)')
+    parser.add_argument('--workers', type=int, default=40,
+                       help='Number of worker threads (default: 40)')
     args = parser.parse_args()
 
     dbx = create_dropbox_client()
