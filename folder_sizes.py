@@ -340,6 +340,8 @@ Examples:
             print(f"Error writing results: {e}")
     finally:
         print("")
+    
+    dbx.close()
 
 if __name__ == '__main__':
     main() 
