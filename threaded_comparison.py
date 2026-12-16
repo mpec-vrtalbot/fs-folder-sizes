@@ -7,22 +7,22 @@ https://github.com/dmcp718/fs-folder-sizes/tree/main
 Folder Size Scanner - A high-performance directory size analyzer
 
 Usage:
-    ./folder_sizes.py --rootdir /path/to/scan [options]
+    ./folder_sizes.py --remote_root /path/to/scan [options]
 
 Options:
-    --rootdir PATH   Root directory path to scan (required)
-    --output FILE        Output CSV file path (default: folder_size_outputs.csv)
-    --workers N          Number of scanner threads (default: 8)
+    --remote_root PATH   Root directory path to scan (required)
+    --local_root PATH  Local directory path to compare to the rootdir
+    --workers N      Number of scanner threads (default: 40)
 
 Examples:
-    # Basic scan of a directory
-    ./folder_sizes.py --rootdir /data
+    # Basic comparison
+    ./folder_sizes.py --remote_root /data
 
     # Scan with custom output file
-    ./folder_sizes.py --rootdir /data --output sizes.csv
+    ./folder_sizes.py --remote_root /data --local_root sizes.csv
 
     # Use 16 worker threads
-    ./folder_sizes.py --rootdir /data --workers 16
+    ./folder_sizes.py --remote_root /data --workers 16
 
 The scanner will:
     1. Recursively scan the specified directory
@@ -57,7 +57,6 @@ from dropbox import content_hash
 class ScanStats:
     total_files: int = 0
     total_dirs: int = 0
-    total_size: int = 0
     start_time: float = 0
     end_time: float = 0
 
@@ -85,30 +84,58 @@ class BatchCounter:
     def __init__(self):
         self.files = 0
         self.dirs = 0
-        self.size = 0
 
-    def update(self, files=0, dirs=0, size=0):
+    def update(self, files=0, dirs=0):
         self.files += files
         self.dirs += dirs
-        self.size += size
 
 class FolderScanner:
-    def __init__(self, dbx:dropbox.Dropbox, remote_root: str, max_workers: int = None):
+    def __init__(self, dbx:dropbox.Dropbox, remote_root: str, local_root:str, max_workers: int = None):
         self._dbx = dbx
         self.remote_root = remote_root
+        self.local_root = local_root
+        self.mismatches = []
+        self.empty_folders = []
         self.max_workers = max_workers if max_workers is not None else os.cpu_count()*5
-        self.file_metadata = []
         self.stats = ScanStats()
-        self.folder_sizes = defaultdict(int)
         self._stats_lock = threading.Lock()
         self.work_queue = Queue()
         self.processed_dirs = set()
         self._running = threading.Event()
 
+    def local_path(self, 
+        remote_path:str
+    )->str:
+        # Replace the top parent folder only because of a known Dropbox metadata case inconsistency issue in subfolders:
+        # https://community.dropbox.com/en/discussion/260043/case-sensitivity-of-path-display-with-renamed-parent-folder/p1
+        local_folderpath = remote_path.replace(self.remote_root, self.local_root)
+        local_folderpath = local_folderpath.replace("/", os.sep)   
+        return local_folderpath
+
+    def process_file(
+        self, 
+        entry:dropbox.files.FileMetadata
+    )->None:
+        try:
+            local_filepath = self.local_path(entry.path_display)
+            if os.path.exists(local_filepath):
+                if os.path.getsize(local_filepath) != entry.size:
+                    self.mismatches.append(entry.path_display)
+                else:
+                    with open(local_filepath, "rb") as fb:
+                        filebytes = fb.read()
+                        if entry.content_hash != content_hash.content_hash(filebytes):
+                            self.mismatches.append(entry.path_display)
+            else:
+                print(f"Cannot find {local_filepath}")
+                self.mismatches.append(entry.path_display)
+        except Exception as e:
+            print(f"Error comparing '{entry.path_display}' to '{local_filepath}': {e}")
+            raise
+    
     def _process_directory(self) -> None:
         """Worker function to process directories from the queue."""
         local_counter = BatchCounter()
-        local_sizes = defaultdict(int)
 
         while self._running.is_set():
             try:
@@ -122,12 +149,10 @@ class FolderScanner:
 
             try:
                 subdirs = []
-                empty_dirs = []
                 all_entries = []
-                dir_size = 0
                 result = self._dbx.files_list_folder(remote_folder)
                 if len(result.entries) == 0:
-                    empty_dirs.append(remote_folder)
+                    self.empty_folders.append(remote_folder)
                 else:
                     all_entries.extend(result.entries)
                     while result.has_more:
@@ -137,9 +162,8 @@ class FolderScanner:
                     if isinstance(entry, dropbox.files.FolderMetadata):
                        subdirs.append(entry.path_display)
                     else:
-                        self.file_metadata.append(entry)
-                        dir_size += entry.size
-                        local_counter.update(files=1, size=entry.size)
+                        self.process_file(entry)
+                        local_counter.update(files=1)
                         # Process directories
                     with self._stats_lock:
                         for subdir in subdirs:
@@ -148,19 +172,12 @@ class FolderScanner:
                                 self.processed_dirs.add(subdir)
                                 local_counter.update(dirs=1)
 
-                    # Store directory size
-                    local_sizes[remote_folder] = dir_size
-
                     # Update stats every 2000 files
                     if local_counter.files >= 2000:
                         with self._stats_lock:
                             self.stats.total_files += local_counter.files
                             self.stats.total_dirs += local_counter.dirs
-                            self.stats.total_size += local_counter.size
-                            for path, size in local_sizes.items():
-                                self.folder_sizes[path] += size
                         local_counter = BatchCounter()
-                        local_sizes.clear()
             except Exception as e:
                 print(f"Error processing {remote_folder}: {e}")
                 raise
@@ -172,9 +189,6 @@ class FolderScanner:
             with self._stats_lock:
                 self.stats.total_files += local_counter.files
                 self.stats.total_dirs += local_counter.dirs
-                self.stats.total_size += local_counter.size
-                for path, size in local_sizes.items():
-                    self.folder_sizes[path] += size
 
     def scan(self) -> None:
         """Perform parallel directory scanning."""
@@ -243,55 +257,10 @@ class FolderScanner:
                     except:
                         pass
 
-            print("\nCalculating directory sizes...")
-            # Calculate cumulative directory sizes
-            try:
-                for path in sorted(self.folder_sizes.keys(), key=len, reverse=True):
-                    parent = str(Path(path).parent)
-                    if parent in self.folder_sizes:
-                        self.folder_sizes[parent] += self.folder_sizes[path]
-            except:
-                pass
-
         except Exception as e:
             print(f"\nError during scan: {e}")
         finally:
             self.stats.end_time = time.time()
-
-    def write_folder_sizes_report(self, output_file: str) -> None:
-        """Write folder sizes to CSV file."""
-        with open(output_file, 'w', encoding="utf-8", newline='') as f:
-            writer = csv.writer(f)
-            writer.writerow(['Folder Path', 'Size'])
-            
-            # Get sorted items
-            items = sorted(self.folder_sizes.items())
-            
-            # Write to CSV
-            for path, size in items:
-                rel_path = "/" if path == self.remote_root else str(Path(path).relative_to(self.remote_root))
-                writer.writerow([rel_path, human_readable_size(size)])
-
-    def print_summary(self) -> None:
-        """Print scan summary to console."""
-        try:
-            print("\nScan Summary:")
-            print(f"Total Files: {self.stats.total_files:,}")
-            print(f"Total Directories: {self.stats.total_dirs:,}")
-            print(f"Total Size: {human_readable_size(self.stats.total_size)}")
-            print(f"Scan Time: {self.stats.duration:.2f} seconds")
-            print(f"Scan Rate: {self.stats.scan_rate:.2f} entries/sec")
-        except:
-            print("\nUnable to print complete summary")
-
-def get_executable_dir():
-    """Get the directory where the executable/script is located"""
-    if getattr(sys, 'frozen', False):
-        # Running as compiled executable
-        return Path(sys.executable).parent
-    else:
-        # Running as script
-        return Path(__file__).parent
 
 def main():
     parser = argparse.ArgumentParser(
@@ -300,17 +269,16 @@ def main():
         epilog="""
 Examples:
     # Basic scan
-    ./folder_sizes.py --rootdir /data
+    ./folder_sizes.py --remote_root '/MPEC/MPEC Model Proj/Healey/Exciting Project' --local_root 'Y:\\Healey\\Exciting Project'
 
     # Scan with 16 workers
-    ./folder_sizes.py --rootdir /data --workers 16
+    ./folder_sizes.py --remote_root '/MPEC/MPEC Model Proj/Healey/Exciting Project' --local_root 'Y:\\Healey\\Exciting Project' --workers 16
         """)
     
-    parser.add_argument('--rootdir', required=True, 
-                       help='Root Dropbox path to scan (e.g., /MPEC/MPEC Model Proj/Healey)')
-    default_output = get_executable_dir() / 'folder_size_outputs.csv'
-    parser.add_argument('--output', default=default_output,
-                       help='Output CSV file path (default: folder_size_outputs.csv)')
+    parser.add_argument('--remote_root', required=True, 
+                       help='Remote Dropbox folder to scan (e.g., /MPEC/MPEC Model Proj/Healey/Exciting Project)')
+    parser.add_argument('--local_root', required=True,
+                       help='Local folder to compare to Dropbox (e.g., Y:\\Healey\\Exciting Project)')
     parser.add_argument('--workers', type=int, default=40,
                        help='Number of worker threads (default: 40)')
     args = parser.parse_args()
@@ -318,28 +286,53 @@ Examples:
     dbx = create_dropbox_client()
     scanner = FolderScanner(
         dbx,
-        args.rootdir,
+        args.remote_root,
+        args.local_root,
         max_workers=args.workers,
     )
 
-    print("\n")
-    print(f"Scanning {args.rootdir}\n Start time: {time.ctime()}")
+    print("Dropbox folder name:", scanner.remote_root)
+    print("Local directory:", scanner.local_root)
+    if not os.path.exists(scanner.local_root):
+        print(scanner.local_root, "does not exist on your filesystem")
+        sys.exit(1)
+    elif not os.path.isdir(scanner.local_root):
+        print(scanner.local_root, "is not a folder on your filesystem")
+        sys.exit(1)
+    print(f"Start time: {time.ctime()}\nScanning Dropbox (this might take a while for large folders)...")
     
     try:
         scanner.scan()
-        scanner.print_summary()
-        scanner.write_folder_sizes_report(args.output)
-        print(f"\nFolder sizes report written to: {args.output}")
+        print(f"Finished comparing {scanner.stats.total_files} files in {scanner.remote_root} and {scanner.local_root}")
+        print(f"Scan Time: {scanner.stats.duration:.2f} seconds")
+        print(f"Scan Rate: {scanner.stats.scan_rate:.2f} entries/sec")
+        with open(f"{os.path.basename(scanner.local_root)} Comparison.txt", "w", encoding="utf-8") as logfile:
+            if len(scanner.mismatches) > 0:
+                logfile.write("\n".join(scanner.mismatches))
+                print(f"{len(scanner.mismatches)} differences were found. Differing paths have been printed to the comparison log.")
+            else:
+                print(f"Folder contents were reviewed and found identical.\nConfirmation has been printed in the comparison log.")
+                logfile.write(f"{scanner.remote_root} matches {scanner.local_root}\n")
+                logfile.write(f"Transfer confirmed at {time.ctime()}")
+            if len(scanner.empty_folders) > 0:
+                print(f"{len(scanner.empty_folders)} empty folders were not downloaded from Dropbox because they could cause confusion.")
+                print_list = input("Would you like a list of the empty Dropbox folder paths in the logfile?")
+                if print_list in ("Yes", "yes", "Y", "y"):
+                    logfile.write("\nEmpty Dropbox folders (not downloaded):\n")
+                    logfile.write("\n".join(scanner.empty_folders))
+            
+            print(f"\nComparison results written to: {args.local_root}")
     except KeyboardInterrupt:
         print("\nScan interrupted. Writing partial results...")
-        try:
-            scanner.print_summary()
-            scanner.write_folder_sizes_report(args.output)
-            print(f"\nPartial results written to: {args.output}")
-        except Exception as e:
-            print(f"Error writing results: {e}")
+        if len(scanner.mismatches) > 0:
+            print(f"{len(scanner.mismatches)} differences have been found so far. Printing them to the comparison log...")
+            with open(f"{os.path.basename(scanner.local_root)} Comparison.txt", "w", encoding="utf-8") as logfile:
+                logfile.write("\n".join(scanner.mismatches))
+        else:
+            print("No differences have been found so far.")
     finally:
         print("")
+    dbx.close()
 
 if __name__ == '__main__':
     main() 
